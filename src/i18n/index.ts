@@ -1,23 +1,31 @@
-// 界面多语言（中文为默认语言，英文 / 泰文为可选附加语言）。
+// 界面多语言（中文为默认语言，英文 / 泰文 / 韩文为可选附加语言）。
 // - 中文文案直接写在源码中，同时作为翻译字典的 key；未翻译的文案自动回退为中文。
-// - 英文 / 泰文的界面文案在 src/i18n/locales/*.ts，数据标签在 data/i18n/<lang>/*.json（按原有 id 索引）。
+// - 英文 / 泰文 / 韩文的界面文案在 src/i18n/locales/*.ts，数据标签在 data/i18n/<lang>/*.json（按原有 id 索引）。
 // - 发给图像模型的提示词始终使用原始数据，不受界面语言影响。
 import { createElement, Fragment, useSyncExternalStore, type ReactNode } from 'react'
-import type { CostumeItem, PortraitItem, PoseGroup, PoseItem } from '@/types/gallery'
+import type { CharacterCardItem, CostumeItem, PortraitItem, PoseGroup, PoseItem } from '@/types/gallery'
 
-export const LANGS = ['zh', 'en', 'th'] as const
+export const LANGS = ['zh', 'en', 'th', 'ko'] as const
 export type Lang = (typeof LANGS)[number]
 export const DEFAULT_LANG: Lang = 'zh'
 export const LANG_STORAGE_KEY = 'ai-pose-gallery-lang'
-export const LANG_LABELS: Record<Lang, string> = { zh: '中文', en: 'English', th: 'ไทย' }
-const HTML_LANG: Record<Lang, string> = { zh: 'zh-CN', en: 'en', th: 'th' }
+export const LANG_LABELS: Record<Lang, string> = { zh: '中文', en: 'English', th: 'ไทย', ko: '한국어' }
+const HTML_LANG: Record<Lang, string> = { zh: 'zh-CN', en: 'en', th: 'th', ko: 'ko' }
 
 type Dict = Record<string, string>
+export interface CharacterLabels {
+  name: string
+  title: string
+  hair: string
+  summary: string
+}
 export interface DataLabels {
   /** 姿势名称，key 为去掉角度后缀的姿势 id（如 full_sexy_P001） */
   poses: Dict
   /** 服装名称，key 为服装 id */
   costumes: Dict
+  /** 原创角色卡翻译，key 为角色卡 id（如 char_001） */
+  characters: Record<string, CharacterLabels>
   /** 分类、体系、角度、标签、发长、发型等词条，key 为原中文词条 */
   terms: Dict
 }
@@ -28,7 +36,7 @@ interface State {
   data: DataLabels
 }
 
-const EMPTY: DataLabels = { poses: {}, costumes: {}, terms: {} }
+const EMPTY: DataLabels = { poses: {}, costumes: {}, characters: {}, terms: {} }
 let state: State = { lang: DEFAULT_LANG, ui: {}, data: EMPTY }
 const listeners = new Set<() => void>()
 
@@ -36,11 +44,12 @@ export function isLang(value: unknown): value is Lang {
   return typeof value === 'string' && (LANGS as readonly string[]).includes(value)
 }
 
-/** 首次访问按浏览器语言选择：th* → 泰文，en* → 英文，其余（含 zh*）→ 中文。 */
+/** 首次访问按浏览器语言选择：th* → 泰文，en* → 英文，ko* → 韩文，其余（含 zh*）→ 中文。 */
 export function detectLang(languages: readonly string[]): Lang {
   const first = (languages[0] || '').toLowerCase()
   if (first.startsWith('th')) return 'th'
   if (first.startsWith('en')) return 'en'
+  if (first.startsWith('ko')) return 'ko'
   return 'zh'
 }
 
@@ -53,24 +62,55 @@ function storedLang(): Lang | null {
   }
 }
 
-async function loadJson(url: string): Promise<Dict> {
+async function loadJson<T = Dict>(url: string): Promise<T> {
   try {
     const res = await fetch(url)
-    return res.ok ? ((await res.json()) as Dict) : {}
+    return res.ok ? ((await res.json()) as T) : ({} as T)
   } catch {
-    return {}
+    return {} as T
   }
+}
+
+const I18N_DATA_VERSION = '20261224-legacy'
+
+const UI_LOADERS = {
+  en: () => import('./locales/en'),
+  th: () => import('./locales/th'),
+  ko: () => import('./locales/ko'),
+}
+
+let enCharacterPromptDataPromise: Promise<{
+  characters: Record<string, CharacterLabels>
+  terms: Dict
+}> | null = null
+
+/** 按需加载英文角色卡与词条数据（供角色卡创作台 EN Prompt 使用，与界面语言解耦）。 */
+export function loadEnCharacterPromptData(): Promise<{
+  characters: Record<string, CharacterLabels>
+  terms: Dict
+}> {
+  if (state.lang === 'en' && Object.keys(state.data.characters).length > 0) {
+    return Promise.resolve({ characters: state.data.characters, terms: state.data.terms })
+  }
+  if (!enCharacterPromptDataPromise) {
+    enCharacterPromptDataPromise = Promise.all([
+      loadJson<Record<string, CharacterLabels>>(`/data/i18n/en/characters.json?v=${I18N_DATA_VERSION}`),
+      loadJson<Dict>(`/data/i18n/en/terms.json?v=${I18N_DATA_VERSION}`),
+    ]).then(([characters, terms]) => ({ characters, terms }))
+  }
+  return enCharacterPromptDataPromise
 }
 
 async function loadResources(lang: Lang): Promise<Pick<State, 'ui' | 'data'>> {
   if (lang === 'zh') return { ui: {}, data: EMPTY }
-  const [ui, poses, costumes, terms] = await Promise.all([
-    (lang === 'en' ? import('./locales/en') : import('./locales/th')).then((m) => m.default as Dict),
-    loadJson(`/data/i18n/${lang}/poses.json`),
-    loadJson(`/data/i18n/${lang}/costumes.json`),
-    loadJson(`/data/i18n/${lang}/terms.json`),
+  const [ui, poses, costumes, characters, terms] = await Promise.all([
+    UI_LOADERS[lang]().then((m) => m.default),
+    loadJson(`/data/i18n/${lang}/poses.json?v=${I18N_DATA_VERSION}`),
+    loadJson(`/data/i18n/${lang}/costumes.json?v=${I18N_DATA_VERSION}`),
+    loadJson<Record<string, CharacterLabels>>(`/data/i18n/${lang}/characters.json?v=${I18N_DATA_VERSION}`),
+    loadJson(`/data/i18n/${lang}/terms.json?v=${I18N_DATA_VERSION}`),
   ])
-  return { ui, data: { poses, costumes, terms } }
+  return { ui, data: { poses, costumes, characters, terms } }
 }
 
 function apply(lang: Lang, res: Pick<State, 'ui' | 'data'>) {
@@ -144,6 +184,37 @@ export function portraitStyle(item: PortraitItem): string {
 
 export function portraitTitle(item: PortraitItem): string {
   return term(item.标题)
+}
+
+export function characterName(item: CharacterCardItem): string {
+  return state.data.characters[item.id]?.name || item.姓名
+}
+
+export function characterTitle(item: CharacterCardItem): string {
+  return state.data.characters[item.id]?.title || item.标题
+}
+
+export function characterHair(item: CharacterCardItem): string {
+  return state.data.characters[item.id]?.hair || item.发型
+}
+
+export function characterSummary(item: CharacterCardItem): string {
+  return state.data.characters[item.id]?.summary || item.穿搭摘要
+}
+
+export function characterSearchText(item: CharacterCardItem): string {
+  if (state.lang === 'zh') return ''
+  return [
+    characterName(item),
+    characterTitle(item),
+    characterHair(item),
+    characterSummary(item),
+    term(item.分类),
+    term(item.画风),
+    term(item.性别),
+    ...item.标签.map(term),
+    ...item.色卡.map(term),
+  ].join(' ')
 }
 
 /** 当前语言下附加的检索文本（中文检索字段仍然保留）。 */
